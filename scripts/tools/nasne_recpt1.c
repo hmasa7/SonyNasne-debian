@@ -570,20 +570,43 @@ static int gen_file_read(void) {      /* 親が動いていれば ext_g0/ext_g1/
     ext_g0 = v[0]; ext_g1 = v[1]; gen_pid = v[2]; gen_no = v[3];
     return 1;
 }
+/* 系統のロック(地デジ T・衛星 S)を、いま誰かが持っているか。2 系統のどちらかが受信していれば(復号でも raw・SI だけでも)持っている */
+static int dual_mode;
+static int band_lock_busy(int is_sat) {
+    long f = sys3(SYS_open, (long)(is_sat ? "/tmp/nasne-recpt1-S.lock" : "/tmp/nasne-recpt1-T.lock"), 0x100 | 2, 0644);
+    int busy;
+    if (f < 0) return 0;
+    busy = sys3(SYS_flock, f, 2 | 4, 0) < 0;     /* LOCK_EX|LOCK_NB */
+    sys3(SYS_close, f, 0, 0);
+    return busy;
+}
+/* もう一方の系統が受信している最中に ACTIVATE すると、SendStream の中で戻らなくなることがある(Issue #12。docs/11)。
+ * 作り直し(閉じて開き直して ACTIVATE)は、頼んだ系統のほかに受信している系統が無いときだけ行う。頼んだ系統は自分のロックを
+ * 持っているので、2 系統とも使用中なら断る(子は頼む前にも確かめるが、その後でもう一方が始まった場合の備え)。
+ * まだ共有の GENERIC が無いときに新しく作るのは、どの系統も受信していないときだけ。
+ * (2026-11-19、試作で、もう一方の系統が raw を受信中に作り直して、親が D 状態になった) */
 static void shared_generic_check(void) {      /* 親が、起動時・fork の前・SIGUSR1 のあとに呼ぶ */
-    long b;
+    long b; int rebuilding = 0;
     if (!shared_generic) return;
     if (gen_fd >= 0) {
         b = sys3(SYS_open, (long)GEN_BAD, 0, 0);
         fd = gen_fd;
         if (b < 0 && fw_alive()) { fd = -1; return; }              /* 使える */
-        if (b >= 0) sys3(SYS_close, b, 0, 0);
+        if (b >= 0) {
+            sys3(SYS_close, b, 0, 0);
+            if (dual_mode && band_lock_busy(0) && band_lock_busy(1)) {     /* 2 系統とも受信中: 作り直さない */
+                lgx("shared generic: 2 系統とも受信中なので、作り直さない", ext_g0);
+                sys3(SYS_unlink, (long)GEN_BAD, 0, 0); fd = -1; return;
+            }
+        }
+        rebuilding = 1;
         lgx("shared generic: 作り直す", ext_g0);
         sys3(SYS_unlink, (long)GEN_FILE, 0, 0);
         if (fw_alive()) { clr(tb, 0xb4 / 4 + 2); tb[0xa4 / 4] = ext_g0; tb[0xa8 / 4] = ext_g1; tb[0xb0 / 4] = 0x400; ioc(tb, 0xb4, 0x2f, 5000); }
         sys3(SYS_close, gen_fd, 0, 0); gen_fd = fd = -1; ext_g0 = ext_g1 = 0;
     }
     sys3(SYS_unlink, (long)GEN_BAD, 0, 0);
+    if (!rebuilding && dual_mode && (band_lock_busy(0) || band_lock_busy(1))) { fd = -1; return; }     /* 新しく作るのは、どの系統も受信していないときだけ。次の接続の前にまた試す */
     gen_fd = fd = sys3(SYS_open, (long)"/dev/vixs/xcodedrv", 2, 0);
     if (fd < 0 || !fw_alive()) {        /* ファームが止まっていれば、子がドライバを入れ直す(親が fd を持っていると外せない)。次の接続で、また試す */
         lgx("shared generic: ドライバかファームが使えないので、今回は共有しない", 0);
@@ -649,7 +672,9 @@ static int open_streams_inner(struct svc *s, int is_sat) {
     rv = ioc(ob_sec, 0x9ec, 0x30, 2000);
     lgx("open_streams SECUREDTS rv", rv);
     if (rv != 1) { err("復号ストリーム(OPEN_SECUREDTS)を開けない rv="); errhex(rv); err("\n"); 
-        if (using_shared && !regen_tried) { regen_tried = 1; if (shared_generic_regen("OPEN_SECUREDTS")) return open_streams_inner(s, is_sat); }
+        if (using_shared && !regen_tried) { regen_tried = 1;
+            if (dual_mode && band_lock_busy(!is_sat)) err("もう一方の系統が受信中なので、共有の GENERIC を作り直さない\n");     /* 受信中の ACTIVATE を避ける */
+            else if (shared_generic_regen("OPEN_SECUREDTS")) return open_streams_inner(s, is_sat); }
         return -1;
     }
     h_sec0 = ob_sec[0xa4 / 4]; h_sec1 = ob_sec[0xa8 / 4];
@@ -1439,6 +1464,7 @@ again:
         if (using_shared && !av_first && !regen_tried && now_ms() - t_start >= REACT_MS) {
             regen_tried = 1;    /* ほかのプロセスが GENERIC を閉じると、活性化が失われる(ACTIVATE し直しても戻らない)。親に作り直してもらい、開き直す */
             if (other_band_av_ok(is_sat)) err("映像・音声が出ないが、もう一方の系統は同じ GENERIC で映っているので、作り直さない\n");
+            else if (dual_mode && band_lock_busy(!is_sat)) err("映像・音声が出ないが、もう一方の系統が受信中なので、作り直さない\n");     /* raw・SI だけの受信でも、受信中の ACTIVATE を避ける */
             else if (shared_generic_regen("映像・音声が出ない")) {
                 clr(tb, 0xb4 / 4 + 2); tb[0xa4 / 4] = h_sec0; tb[0xa8 / 4] = h_sec1; ioc(tb, 0xb4, 0x11, 5000); h_sec0 = h_sec1 = 0; prev_sec = 0xff;
                 if (open_streams_inner(s, is_sat) < 0) break;

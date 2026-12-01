@@ -23,7 +23,7 @@ http://<nasne>:8302/healthz      ok
 | 稼働時間・負荷・メモリ・カーネル | `/proc` | メモリの「空き」は free + buffers + cached |
 | ディスク使用量(`/` と `/data`) | `df` | `/` は p3 の中の ext3 イメージ、`/data` は録画領域(XFS) |
 | HDD の温度・SMART 健康状態・通電時間・電源投入回数・代替/保留/訂正不能セクタ | `smartctl`(smartmontools) | **待機中(スピンダウン中)は起こさず**、前回の値を返す(`standby: true`)。SMART の再取得は最短60秒おき |
-| MCU の状態(ウォッチドッグ停止中か、電源ボタンの長押しラッチ、タイマー起動か) | `mcui2c r 20 6` | [docs/06](06_mcu_watchdog.md) |
+| MCU の状態(ウォッチドッグ停止中か、電源ボタンの長押しラッチ、タイマー起動か) | `mcui2c r 20 6` | **最短 300 秒おきにしか読まず、その間は前回の値(失敗も含む)を返す**(`age_s` は前回読んでからの秒数)。MCU は I2C の転送ごとに一定の確率で誤動作するので、問い合わせのたびに読まない([docs/06](06_mcu_watchdog.md))。そのため、MCU の I2C が止まったことが `available: false` に出るまで、最大 300 秒遅れる。長押しの検出は `nasne-powerbtn` が行うので、この遅れの影響を受けない |
 | チューナーの使用状況 | `nasne-recpt1` の `/status`(8301番) | 録画・視聴中は `busy` |
 | 警告 | 上の値から判定 | HDD温度55℃以上、SMART が PASSED でない、保留/代替/訂正不能セクタが**急に増えた**(既定: 24時間で16個以上。あるだけなら警告にせず `notes` に出す)、ディスク使用率95%以上、メモリの空きが15MB未満、**チューナーのプロセスが固まっている**(`nasne-recpt1` が D 状態のまま、CPU時間が30秒以上まったく進まない。**D 状態だけでは判定しない**(正常な受信中も、ドライバの中で待つのでほとんど D 状態になる)。電源の入れ直しが必要。[docs/11](11_tv_streaming.md)) |
 
@@ -33,7 +33,7 @@ SoC(MIPS)の温度センサーは、カーネルに hwmon/thermal が無く、�
 
 ```json
 {"hdd":{"device":"/dev/sda","health":"PASSED","power_on_hours":624,"temperature_c":38,"pending_sectors":1,"standby":false, ...},
- "mcu":{"available":true,"watchdog_disabled":true,"power_button_latch":false,"timer_wake_boot":false,"raw":"13 80 00 02 4c 6f"},
+ "mcu":{"age_s":12,"available":true,"watchdog_disabled":true,"power_button_latch":false,"timer_wake_boot":false,"raw":"13 80 00 02 4c 6f"},
  "tuner":{"available":true,"busy":false,"status":"idle"},
  "warnings":["HDD の保留セクタが急に増えた (48 個、24時間で +20)"], "ok":false, ...}
 ```
@@ -50,6 +50,7 @@ SoC(MIPS)の温度センサーは、カーネルに hwmon/thermal が無く、�
 | `NASNE_STATUS_DEVICE` | /dev/sda | SMART を読むデバイス |
 | `NASNE_STATUS_TEMP_WARN` | 55 | 温度警告のしきい値(℃) |
 | `NASNE_STATUS_SECTOR_JUMP` | 16 | 保留・代替・訂正不能セクタが、窓の間にこの個数以上増えたら警告 |
+| `NASNE_STATUS_MCU_CACHE_S` | 300 | MCU の状態を読み直す間隔(秒)。`0` で問い合わせのたびに読む(以前の動作。MCU の誤動作が増えるので勧めない) |
 | `NASNE_STATUS_SECTOR_WINDOW_H` | 24 | 上の「窓」(時間)。履歴は `/var/lib/nasne-status/sectors`(`NASNE_STATUS_STATE`)に7日分。履歴が窓より短いときは、いちばん古い記録との差 |
 
 `/etc/init.d/nasne-status restart` で反映します。

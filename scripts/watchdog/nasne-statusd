@@ -8,7 +8,9 @@
 # HDD が待機中(スピンダウン中)なら、起こさずに前回の値を返す(standby:true)。SMARTの取得は最短60秒おき。
 # HDD の保留・代替・訂正不能セクタは、「ある」だけでは警告にしない(notes に出す)。一定時間(既定24時間)で一定数(既定16個)以上増えたときだけ警告にする。
 # 設定: /etc/default/nasne-status  (NASNE_STATUS_PORT=8302  NASNE_STATUS_BIND=0.0.0.0  NASNE_STATUS_DEVICE=/dev/sda  NASNE_STATUS_TEMP_WARN=55
-#       NASNE_STATUS_SECTOR_JUMP=16  NASNE_STATUS_SECTOR_WINDOW_H=24  NASNE_STATUS_STATE=/var/lib/nasne-status/sectors)
+#       NASNE_STATUS_SECTOR_JUMP=16  NASNE_STATUS_SECTOR_WINDOW_H=24  NASNE_STATUS_STATE=/var/lib/nasne-status/sectors
+#       NASNE_STATUS_MCU_CACHE_S=300)
+# MCU の状態は最短 NASNE_STATUS_MCU_CACHE_S 秒おきにしか読まない(MCU との通信を減らすため。docs/06)。
 use strict;
 use warnings;
 use IO::Socket::INET;
@@ -24,6 +26,7 @@ my $SECTOR_JUMP = $ENV{NASNE_STATUS_SECTOR_JUMP} || 16;
 my $SECTOR_WIN  = ($ENV{NASNE_STATUS_SECTOR_WINDOW_H} || 24) * 3600;
 my $SECTOR_FILE = $ENV{NASNE_STATUS_STATE} || '/var/lib/nasne-status/sectors';
 my $RECPT1 = $ENV{NASNE_RECPT1_PORT} || 8301;
+my $MCU_CACHE = $ENV{NASNE_STATUS_MCU_CACHE_S} // 300;   # MCU の状態を読み直す間隔(秒)。0 で毎回読む(以前の動作)
 
 sub slurp { my ($f) = @_; open(my $h, '<', $f) or return ''; local $/; my $s = <$h>; close $h; return defined $s ? $s : ''; }
 sub run_cmd {   # 標準出力+標準エラーを返す。timeout 秒で打ち切る
@@ -83,14 +86,29 @@ sub hdd_info {
     return \%r;
 }
 
+# MCU は I2C の転送 1 回ごとに一定の小さな確率で誤動作する(線を押さえて固まる・勝手に電源を切る。docs/06)。
+# 問い合わせのたびに読むと、監視(毎分など)や開いたままの状態ページ(10 秒ごとに更新)の分だけ転送が増える
+# (実測: 8.7 時間で MCU との転送の 4 割、2,087 回がこのプログラムだった)。そこで、読んだ結果(失敗も含む)を
+# $MCU_CACHE 秒のあいだ使い回す。ここで出す値(ウォッチドッグ停止・タイマー起動・長押しのラッチ)は、起動後はほとんど変わらない。
+# 長押しの検出は nasne-powerbtn が別に行うので、ここが遅れても電源ボタンの動作には影響しない。
+my %mcu_cache = (t => 0);
 sub mcu_info {
-    my $out = run_cmd(3, 'mcui2c', 'r', '20', '6');
-    return { available => bool(0) } unless $out =~ /data=((?:[0-9a-f]{2}\s?){6})/i;
-    my @b = map { hex } split ' ', $1;
-    return {
-        available => bool(1), raw => join(' ', map { sprintf '%02x', $_ } @b),
-        watchdog_disabled => bool($b[1] & 0x80), power_button_latch => bool($b[1] & 0x10), timer_wake_boot => bool($b[1] & 0x02),
-    };
+    my $now = time;
+    if (!$mcu_cache{t} || $now - $mcu_cache{t} >= $MCU_CACHE || $now < $mcu_cache{t}) {
+        my $out = run_cmd(3, 'mcui2c', 'r', '20', '6');
+        my %r;
+        if ($out =~ /data=((?:[0-9a-f]{2}\s?){6})/i) {
+            my @b = map { hex } split ' ', $1;
+            %r = (available => bool(1), raw => join(' ', map { sprintf '%02x', $_ } @b),
+                  watchdog_disabled => bool($b[1] & 0x80), power_button_latch => bool($b[1] & 0x10), timer_wake_boot => bool($b[1] & 0x02));
+        } else {
+            %r = (available => bool(0));
+        }
+        %mcu_cache = (t => $now, h => \%r);
+    }
+    my %r = %{ $mcu_cache{h} };
+    $r{age_s} = $now - $mcu_cache{t};
+    return \%r;
 }
 
 # nasne-recpt1 のプロセスが、カーネルのドライバの中で戻らなくなって「固まっている」かどうか。

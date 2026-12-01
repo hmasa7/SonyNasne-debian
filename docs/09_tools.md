@@ -180,6 +180,7 @@ mipsel-linux-gnu-gcc -O2 -nostartfiles -Wl,-e,_start -o physrd  scripts/tools/ph
 | `stage1/*` | 公式HDDの `00550066.dlm` 差し替えだけでSPI書き換え→Debian直起動へ移行するツール一式([docs/13](13_full_setup_from_official_hdd.md))。`make_stage1_dlm.py --mode backup` は **SPIを読むだけのバックアップ版**([docs/16](16_spi_backup_dlm.md)) |
 | `tools/physrd` | `physrd w <phys_hex> <nwords>` / `physrd r <phys_hex> <nbytes>`: `/dev/mem` 経由の読み出し専用(SoCレジスタ・RAM) |
 | `tools/physio` | `physio r <phys> <nwords>` / `physio w <phys> <value>`: `/dev/mem` 経由の読み書き。**書き込みは危険** |
+| `tools/gpiowatch` | `gpiowatch <秒> [<ポート>=<16進マスク>]...`: GPIO ポート A〜J・L の入力レジスタを読むだけで見張り、変化したビットを時刻つきで出す(マスクしたビットは回数だけ数える)。電源ボタンなどの線を探す用([docs/06](06_mcu_watchdog.md))。`nice -n 19` で動かす |
 
 > ⚠️ I2C を `/dev/mem` のレジスタ直叩きで行ってはいけない(MCUのI2Cが固まり、電源サイクルが必要になる)。必ずドライバ経由のツールを使う。[docs/06](06_mcu_watchdog.md)
 
